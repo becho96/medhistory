@@ -2,12 +2,12 @@
 
 The quota is per-billing-owner per calendar month:
 - A user without a family owner billing themselves is the billing owner.
-- A user who is a member in family_relations bills against the family owner.
+- Members use the family owner unless only their personal Pro is active.
 - All documents uploaded by the owner OR any of the owner's family members
   are summed into a single monthly counter against the owner's tier limit.
 
 Pro tier is granted with an explicit expiry (pro_expires_at). Expiry is
-resolved lazily in get_effective_tier — when we observe an expired row
+resolved lazily in _resolve_billing — when we observe an expired row
 during a normal request, we downgrade in place.
 """
 
@@ -74,10 +74,10 @@ class PromoCodeError(Exception):
 class SubscriptionService:
 
     @staticmethod
-    async def get_billing_owner_id(user_id: uuid.UUID, db: AsyncSession) -> uuid.UUID:
-        """Return the user whose tier and quota are consumed by `user_id`'s
-        document operations. If user is a family member, that's the owner;
-        otherwise it's the user themselves."""
+    async def _resolve_billing(
+        user_id: uuid.UUID, db: AsyncSession
+    ) -> tuple[uuid.UUID, Tier, Optional[datetime]]:
+        """Keep the original family owner unless personal Pro beats family Free."""
         query = (
             select(FamilyRelation.owner_id)
             .where(FamilyRelation.member_id == user_id)
@@ -85,34 +85,40 @@ class SubscriptionService:
             .limit(1)
         )
         result = await db.execute(query)
-        owner_id = result.scalar_one_or_none()
-        return owner_id if owner_id is not None else user_id
+        owner_id = result.scalar_one_or_none() or user_id
+        result = await db.execute(
+            select(User.id, User.subscription_tier, User.pro_expires_at)
+            .where(User.id.in_([owner_id, user_id]))
+        )
+        plans = {uid: (tier, expires) for uid, tier, expires in result.all()}
+        now = datetime.now(timezone.utc)
+        for candidate in (owner_id, user_id):
+            tier, expires = plans.get(candidate, ("free", None))
+            if tier == "pro" and expires and expires > now:
+                return candidate, "pro", expires
+
+        if plans.get(owner_id, (None, None))[0] == "pro":
+            await db.execute(
+                update(User)
+                .where(
+                    User.id == owner_id,
+                    User.subscription_tier == "pro",
+                    or_(User.pro_expires_at.is_(None), User.pro_expires_at <= now),
+                )
+                .values(subscription_tier="free", pro_expires_at=None, pro_source=None)
+            )
+            await db.commit()
+        return owner_id, "free", None
+
+    @staticmethod
+    async def get_billing_owner_id(user_id: uuid.UUID, db: AsyncSession) -> uuid.UUID:
+        owner_id, _, _ = await SubscriptionService._resolve_billing(user_id, db)
+        return owner_id
 
     @staticmethod
     async def get_effective_tier(user_id: uuid.UUID, db: AsyncSession) -> Tier:
-        """Resolve current tier for the user's billing owner, lazily downgrading
-        Pro if pro_expires_at has passed."""
-        owner_id = await SubscriptionService.get_billing_owner_id(user_id, db)
-
-        result = await db.execute(
-            select(User.subscription_tier, User.pro_expires_at).where(User.id == owner_id)
-        )
-        row = result.one_or_none()
-        if row is None:
-            return "free"
-
-        tier, expires = row
-        if tier == "pro":
-            if expires is None or expires <= datetime.now(timezone.utc):
-                await db.execute(
-                    update(User)
-                    .where(User.id == owner_id)
-                    .values(subscription_tier="free", pro_expires_at=None, pro_source=None)
-                )
-                await db.commit()
-                return "free"
-            return "pro"
-        return "free"
+        _, tier, _ = await SubscriptionService._resolve_billing(user_id, db)
+        return tier
 
     @staticmethod
     def get_monthly_limit(tier: Tier) -> int:
@@ -156,13 +162,9 @@ class SubscriptionService:
 
     @staticmethod
     async def get_usage(user_id: uuid.UUID, db: AsyncSession) -> UsageInfo:
-        owner_id = await SubscriptionService.get_billing_owner_id(user_id, db)
-        tier = await SubscriptionService.get_effective_tier(user_id, db)
+        owner_id, tier, pro_expires_at = await SubscriptionService._resolve_billing(user_id, db)
         limit = SubscriptionService.get_monthly_limit(tier)
         used = await SubscriptionService.count_used_this_month(owner_id, db)
-
-        result = await db.execute(select(User.pro_expires_at).where(User.id == owner_id))
-        pro_expires_at = result.scalar_one_or_none()
 
         return UsageInfo(
             tier=tier,
