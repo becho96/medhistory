@@ -6,8 +6,30 @@ import { healthEventsService } from '../services/healthEvents'
 import { HealthEvent } from '../types'
 import HealthEventModal from '../components/HealthEvents/HealthEventModal'
 import HealthEventCard from '../components/HealthEvents/HealthEventCard'
+import ContextEvents from '../components/HealthEvents/ContextEvents'
+import { useAuthStore } from '../stores/authStore'
 
 export default function HealthEvents() {
+  const [tab, setTab] = useState('События')
+  const profileId = useAuthStore(state => state.activeProfileId ?? state.user?.id)
+  return (
+    <div className="space-y-5">
+      <h1 className="text-2xl font-bold text-gray-900">Самочувствие</h1>
+      <div className="flex border-b border-gray-200">
+        {['События', 'Измерения'].map(name => (
+          <button key={name} onClick={() => setTab(name)} aria-pressed={tab === name}
+            className={`border-b-2 px-4 pb-3 text-sm font-medium ${tab === name
+              ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-500'}`}>
+            {name}
+          </button>
+        ))}
+      </div>
+      {tab === 'События' ? profileId && <ContextEvents key={profileId} profileId={profileId} /> : <Measurements />}
+    </div>
+  )
+}
+
+function Measurements() {
   const [isModalOpen, setIsModalOpen] = useState(false)
   const [selectedEvent, setSelectedEvent] = useState<HealthEvent | undefined>()
   const [dateFrom, setDateFrom] = useState('')
@@ -52,7 +74,6 @@ export default function HealthEvents() {
       {/* Хедер */}
       <div className="flex justify-between items-center">
         <div>
-          <h1 className="text-2xl font-bold text-gray-900">Самочувствие</h1>
           <p className="text-sm text-gray-600 mt-1">
             Отслеживайте свое состояние здоровья
           </p>
@@ -65,7 +86,7 @@ export default function HealthEvents() {
           className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors shadow-sm"
         >
           <Plus className="w-5 h-5" />
-          Добавить событие
+          Добавить измерение
         </button>
       </div>
       
@@ -151,7 +172,7 @@ export default function HealthEvents() {
                 className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
               >
                 <Plus className="w-5 h-5" />
-                Добавить событие
+                Добавить измерение
               </button>
             )}
           </div>
